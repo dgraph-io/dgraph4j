@@ -511,6 +511,30 @@ try {
 ```
 
 ```java
+// By abort reason — when a conflict and a predicate move need different handling
+try {
+    txn.mutate(mutation);
+    txn.commit();
+} catch (TxnConflictException e) {
+    switch (e.getReason()) {
+        case PREDICATE_MOVE:
+            // a predicate is moving between groups: back off, then retry
+            break;
+        case CONFLICT: // another transaction committed to one of the same keys
+        case STALE_STARTTS: // the start timestamp is too old for the server to validate
+        case UNKNOWN: // an older server, or a cause the server does not categorize
+        default:
+            // retry with a new transaction
+            break;
+    }
+}
+```
+
+`getReason()` needs a Dgraph server that reports abort reasons
+([dgraph-io/dgraph#9747](https://github.com/dgraph-io/dgraph/pull/9747)). Against an older server it
+returns `UNKNOWN`, and `getMessage()` always carries the server's full explanation.
+
+```java
 // Routing by subclass — e.g., steering away from a draining node
 try {
     txn.mutate(mutation);
