@@ -249,8 +249,16 @@ public class AbortReasonLiveTest {
   private static void awaitCommitsWork() throws InterruptedException {
     long deadline = System.currentTimeMillis() + 60_000;
     RuntimeException last = null;
-    while (System.currentTimeMillis() < deadline) {
-      Transaction probe = client.newTransaction();
+    long remaining;
+    while ((remaining = deadline - System.currentTimeMillis()) > 0) {
+      // A stub's deadline is absolute, so the mutate, the commit and the cleanup discard of one
+      // attempt share a single budget. An RPC left pending by the restart then fails the attempt
+      // instead of hanging the test past the minute.
+      DgraphClient probeClient =
+          new DgraphClient(
+              DgraphGrpc.newStub(channel)
+                  .withDeadlineAfter(Math.min(remaining, 10_000), TimeUnit.MILLISECONDS));
+      Transaction probe = probeClient.newTransaction();
       try {
         probe.mutate(
             Mutation.newBuilder()
@@ -260,7 +268,6 @@ public class AbortReasonLiveTest {
         return;
       } catch (RuntimeException e) {
         last = e;
-        Thread.sleep(1000);
       } finally {
         try {
           probe.discard();
@@ -268,6 +275,7 @@ public class AbortReasonLiveTest {
           // Best effort: the server cleans up a transaction it could not be told to discard.
         }
       }
+      Thread.sleep(1000);
     }
     throw new AssertionError("cluster did not accept commits within 60s of restarting Zero", last);
   }
