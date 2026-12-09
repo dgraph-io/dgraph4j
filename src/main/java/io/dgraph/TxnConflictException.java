@@ -34,10 +34,11 @@ public class TxnConflictException extends TxnException {
    *       all. Retry with a fresh transaction.
    *   <li>{@link #UNKNOWN} — no category was reported. This covers aborts from older servers that
    *       do not categorize at all, and aborts a current server declines to categorize because no
-   *       published category fits — for example a transaction already aborted out of band by a
-   *       schema change or the idle-transaction reaper, a cancelled context, or a predicate no
-   *       group currently serves. The description still explains what happened; only the machine
-   *       readable category is absent, so callers degrade gracefully.
+   *       published category fits — for example a transaction already aborted out of band (by a
+   *       schema change, the idle-transaction reaper, or a concurrent discard of the same
+   *       transaction), a cancelled context, or a predicate no group currently serves. The
+   *       description still explains what happened; only the machine readable category is absent,
+   *       so callers degrade gracefully.
    * </ul>
    *
    * <p>Categories are matched on the description prefix, and an unrecognized prefix degrades to
@@ -60,10 +61,14 @@ public class TxnConflictException extends TxnException {
   }
 
   /**
-   * Returns the category of this abort. The server encodes the reason as a {@code "<code>: <detail>"}
-   * prefix on the gRPC status description; this method parses that prefix. Against a server that does
-   * not report a reason (older versions), this returns {@link AbortReason#UNKNOWN}. The full
-   * human-readable description remains available via {@link #getMessage()}.
+   * Returns the category of this abort. The server puts the category in front of the gRPC status
+   * description, as {@code "<code>: Transaction has been aborted. Please retry. <detail>"}, and
+   * this method parses the text before the first colon. It returns {@link AbortReason#UNKNOWN} when
+   * that text is not a known category: against a server that does not report a reason (older
+   * versions), and for causes a current server leaves uncategorized. The full human-readable
+   * description remains available via {@link #getMessage()}.
+   *
+   * @return the abort category, or {@link AbortReason#UNKNOWN} if none was reported
    */
   public AbortReason getReason() {
     String desc = getStatus().getDescription();

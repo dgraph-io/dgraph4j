@@ -13,11 +13,12 @@ import io.grpc.StatusRuntimeException;
 import org.testng.annotations.Test;
 
 /**
- * Unit tests for surfacing the transaction-abort reason to the client. The Dgraph server encodes the
- * abort category as a {@code "<code>: <detail>"} prefix on the gRPC ABORTED status; these tests
- * verify that {@link TxnConflictException#getReason()} parses it, that the mapping from a raw gRPC
- * error goes through {@link Exceptions#translate}, and that behavior degrades gracefully against a
- * server that reports no reason.
+ * Unit tests for surfacing the transaction-abort reason to the client. The Dgraph server frames
+ * every abort as {@code "<code>: Transaction has been aborted. Please retry. <detail>"} on the gRPC
+ * ABORTED status, and drops the {@code "<code>: "} prefix when no published category fits. These
+ * tests verify that {@link TxnConflictException#getReason()} parses the prefix, that the mapping
+ * from a raw gRPC error goes through {@link Exceptions#translate}, and that behavior degrades
+ * gracefully against a server that reports no reason.
  */
 public class AbortReasonTest {
 
@@ -33,36 +34,56 @@ public class AbortReasonTest {
     return (TxnConflictException) ex;
   }
 
-  // Verbatim descriptions the server sends, from the abort-detail constants in
-  // dgraph/cmd/zero/oracle.go. Kept literal rather than abbreviated so these fixtures stay a
-  // faithful record of the wire format: several now contain colons of their own after the category
-  // prefix, which is exactly the case the prefix parser has to get right.
+  // The sentence a server without abort reasons sent for every abort. A current server still puts
+  // it in every abort message, so clients that recognize aborts by message text keep working.
+  private static final String LEGACY_SENTENCE = "Transaction has been aborted. Please retry";
+
+  // Verbatim descriptions the server sends, as framed by abortReason() in
+  // dgraph/cmd/zero/oracle.go: "<category>: <legacy sentence>. <detail>". Kept literal rather than
+  // abbreviated so these fixtures stay a faithful record of the wire format: several contain
+  // colons of their own after the category prefix, which is exactly the case the prefix parser has
+  // to get right. TestAbortVocabulary in dgraph/cmd/zero/oracle_reason_test.go pins the same set.
   private static final String SERVER_CONFLICT =
       "conflict: Transaction has been aborted. Please retry. Another transaction committed to one "
           + "of the same keys. The conflicting key cannot be identified: it may be the data key "
           + "written directly, or an index or count key derived from it. On an @upsert predicate "
           + "the uid is excluded, so any two transactions writing the same value conflict";
   private static final String SERVER_STALE_STARTTS =
-      "stale-startts: Transaction start timestamp is older than the oldest timestamp Zero can "
-          + "still validate (Zero leader change, or its conflict map was trimmed at a snapshot). "
-          + "Please retry";
+      "stale-startts: Transaction has been aborted. Please retry. Its start timestamp is older "
+          + "than the oldest timestamp Zero can still validate (Zero leader change, or its "
+          + "conflict map was trimmed at a snapshot)";
   private static final String SERVER_MOVE_IN_FLIGHT =
-      "predicate-move: Commits on predicate name are blocked due to predicate move";
+      "predicate-move: Transaction has been aborted. Please retry. Commits on predicate name are "
+          + "blocked due to predicate move";
   private static final String SERVER_MOVE_COMPLETED =
-      "predicate-move: Mutation done in group: 1. Predicate name assigned to 2";
+      "predicate-move: Transaction has been aborted. Please retry. Mutation done in group: 1. "
+          + "Predicate name assigned to 2";
 
   // Causes the server deliberately leaves uncategorized: it says what happened, but no published
-  // category fits, so it sends the detail with no prefix rather than implying a wrong remedy.
+  // category fits, so it sends the legacy sentence and the detail with no prefix rather than
+  // implying a wrong remedy.
   private static final String SERVER_PRE_ABORTED =
       "Transaction has been aborted. Please retry. It was already aborted before this commit was "
-          + "decided, which happens when a schema update or a drop-predicate cancels pending "
-          + "transactions on a predicate it touched, or when the server ages out transactions idle "
-          + "for longer than --limit \"txn-abort-after\"";
-  private static final String SERVER_TABLET_NIL = "Tablet for name is nil";
-  private static final String SERVER_MALFORMED_KEY = "Unable to find group id in 1name";
+          + "decided, for example because a schema update or a drop-predicate cancelled pending "
+          + "transactions on a predicate it touched, the server aged it out after --limit "
+          + "\"txn-abort-after\" of idleness, or the client discarded it concurrently";
+  private static final String SERVER_TABLET_NIL =
+      "Transaction has been aborted. Please retry. Tablet for name is nil";
+  private static final String SERVER_MALFORMED_KEY =
+      "Transaction has been aborted. Please retry. Unable to find group id in 1name";
   private static final String SERVER_BAD_GROUP_ID =
-      "unable to parse group id from xname: strconv.Atoi: parsing \"x\": invalid syntax";
-  private static final String SERVER_CTX_CANCELLED = "context canceled";
+      "Transaction has been aborted. Please retry. unable to parse group id from x-0-name: "
+          + "strconv.ParseUint: parsing \"x\": invalid syntax";
+  private static final String SERVER_CTX_CANCELLED =
+      "Transaction has been aborted. Please retry. context canceled";
+
+  private static final String[] SERVER_CATEGORIZED = {
+    SERVER_CONFLICT, SERVER_STALE_STARTTS, SERVER_MOVE_IN_FLIGHT, SERVER_MOVE_COMPLETED,
+  };
+  private static final String[] SERVER_UNCATEGORIZED = {
+    SERVER_PRE_ABORTED, SERVER_TABLET_NIL, SERVER_MALFORMED_KEY,
+    SERVER_BAD_GROUP_ID, SERVER_CTX_CANCELLED,
+  };
 
   // --- Reason categorization (the three server-reported categories) ---
 
@@ -126,7 +147,7 @@ public class AbortReasonTest {
   @Test
   public void testLegacyMessageDegradesToUnknown() {
     // Pre-feature servers emit the bare static string with no category prefix.
-    TxnConflictException ex = conflictExceptionFor("Transaction has been aborted. Please retry");
+    TxnConflictException ex = conflictExceptionFor(LEGACY_SENTENCE);
     assertEquals(ex.getReason(), AbortReason.UNKNOWN);
     assertTrue(ex.isRetryable());
   }
@@ -145,11 +166,7 @@ public class AbortReasonTest {
    */
   @Test
   public void testUncategorizedServerCausesDegradeToUnknown() {
-    String[] uncategorized = {
-      SERVER_PRE_ABORTED, SERVER_TABLET_NIL, SERVER_MALFORMED_KEY,
-      SERVER_BAD_GROUP_ID, SERVER_CTX_CANCELLED,
-    };
-    for (String desc : uncategorized) {
+    for (String desc : SERVER_UNCATEGORIZED) {
       TxnConflictException ex = conflictExceptionFor(desc);
       assertEquals(
           ex.getReason(),
@@ -161,19 +178,42 @@ public class AbortReasonTest {
   }
 
   /**
-   * The out-of-band abort opens with the same sentence a pre-feature server sent for every abort,
-   * and the malformed-group-id message carries a colon of its own. Neither may be mistaken for a
-   * category — a false CONFLICT here would tell a caller to retry something that cannot succeed.
+   * Every uncategorized abort opens with the same sentence a pre-feature server sent for every
+   * abort, and the malformed-group-id message carries a colon of its own. Neither may be mistaken
+   * for a category: a false CONFLICT here would tell a caller to retry something that cannot
+   * succeed.
    */
   @Test
   public void testUncategorizedLookalikesAreNotMisparsed() {
-    assertTrue(
-        SERVER_PRE_ABORTED.startsWith("Transaction has been aborted. Please retry"),
-        "fixture should start with the legacy sentence, otherwise this test proves nothing");
-    assertEquals(conflictExceptionFor(SERVER_PRE_ABORTED).getReason(), AbortReason.UNKNOWN);
+    for (String desc : SERVER_UNCATEGORIZED) {
+      assertTrue(
+          desc.startsWith(LEGACY_SENTENCE + ". "),
+          "fixture should start with the legacy sentence, otherwise this test proves nothing: "
+              + desc);
+      assertEquals(conflictExceptionFor(desc).getReason(), AbortReason.UNKNOWN, desc);
+    }
 
     assertTrue(SERVER_BAD_GROUP_ID.contains(":"), "fixture should contain a colon");
     assertEquals(conflictExceptionFor(SERVER_BAD_GROUP_ID).getReason(), AbortReason.UNKNOWN);
+  }
+
+  /**
+   * The compatibility contract of the wire format: whatever the category, the message still
+   * contains the sentence older servers sent, so code that recognizes an abort by its text (rather
+   * than by the ABORTED status code) keeps recognizing it.
+   */
+  @Test
+  public void testEveryServerMessageKeepsTheLegacySentence() {
+    for (String desc : SERVER_CATEGORIZED) {
+      String afterCategory = desc.substring(desc.indexOf(':') + 1).trim();
+      assertTrue(
+          afterCategory.startsWith(LEGACY_SENTENCE + ". "),
+          "categorized message should carry the legacy sentence right after the category: " + desc);
+      assertTrue(conflictExceptionFor(desc).getMessage().contains(LEGACY_SENTENCE), desc);
+    }
+    for (String desc : SERVER_UNCATEGORIZED) {
+      assertTrue(conflictExceptionFor(desc).getMessage().contains(LEGACY_SENTENCE), desc);
+    }
   }
 
   @Test

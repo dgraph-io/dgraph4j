@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+**Added**
+
+- `TxnConflictException.getReason()` reports why the server aborted a transaction, as a
+  `TxnConflictException.AbortReason`: `CONFLICT`, `PREDICATE_MOVE`, `STALE_STARTTS`, or `UNKNOWN`.
+  The category is parsed from the front of the gRPC status description, which Dgraph servers with
+  [dgraph-io/dgraph#9747](https://github.com/dgraph-io/dgraph/pull/9747) send. Older servers, and
+  causes the server leaves uncategorized, report `UNKNOWN`. `getMessage()` and `isRetryable()` are
+  unchanged. ([#290])
+
 **Changed**
 
 - `AsyncTransaction.close()` logs a failed abort instead of throwing it, so closing no longer masks
@@ -159,6 +168,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.1.0/),
 - chore: added a test for best effort queries ([#182])
 
 [#296]: https://github.com/dgraph-io/dgraph4j/pull/296
+[#290]: https://github.com/dgraph-io/dgraph4j/pull/290
 [#295]: https://github.com/dgraph-io/dgraph4j/pull/295
 [#297]: https://github.com/dgraph-io/dgraph4j/pull/297
 [#294]: https://github.com/dgraph-io/dgraph4j/pull/294
