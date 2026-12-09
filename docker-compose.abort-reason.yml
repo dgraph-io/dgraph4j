@@ -3,8 +3,10 @@
 # predicate-move case; the single zero is restartable for the stale-startts case.
 #
 # Usage:
-#   make local-image                 # build dgraph/dgraph:local from this branch
+#   make local-image                 # in a dgraph checkout with dgraph-io/dgraph#9747:
+#                                    # builds dgraph/dgraph:local
 #   docker compose -f docker-compose.abort-reason.yml up -d
+#   TEST_ABORT_REASON_LIVE=true \
 #   TEST_GRPC_PORT=9180 \
 #   TEST_ZERO_HTTP=localhost:6180 \
 #   TEST_ZERO_RESTART_CMD="docker compose -f docker-compose.abort-reason.yml restart zero1" \
