@@ -33,9 +33,17 @@ import org.testng.annotations.Test;
  * {@link TxnConflictException#getReason()}. This closes the loop the unit tests cannot — proving the
  * server actually emits the categorized reason on the wire and the client parses it.
  *
+ * <p>This class is opt-in. It runs {@code DropAll} and, for the stale-startts case, restarts Zero,
+ * so it must only ever touch a cluster dedicated to it ({@code docker-compose.abort-reason.yml}),
+ * never the shared ACL-enabled integration cluster the rest of the suite uses on the same default
+ * port. Without the opt-in flag every test here is skipped, which is what happens in the default
+ * {@code ./gradlew build}.
+ *
  * <p>Configuration (system properties or environment variables):
  *
  * <ul>
+ *   <li>{@code dgraph.test.abortReasonLive} / {@code TEST_ABORT_REASON_LIVE} — set to {@code true}
+ *       to run this class at all
  *   <li>{@code dgraph.test.host} / {@code TEST_HOSTNAME} — alpha host (default {@code localhost})
  *   <li>{@code dgraph.test.port} / {@code TEST_GRPC_PORT} — alpha gRPC port (default {@code 9180})
  *   <li>{@code dgraph.test.zeroHttp} / {@code TEST_ZERO_HTTP} — zero HTTP admin (e.g. {@code
@@ -44,10 +52,16 @@ import org.testng.annotations.Test;
  *       restarts Zero; enables the stale-startts test
  * </ul>
  *
- * Tests whose infrastructure is not configured are skipped (not failed), so the file is safe in the
- * default run. Run explicitly with {@code --tests io.dgraph.AbortReasonLiveTest}.
+ * Tests whose infrastructure is not configured are skipped (not failed). Once opted in, a cluster
+ * that cannot be reached or rejects the setup is a failure, not a skip. Run explicitly with {@code
+ * --tests io.dgraph.AbortReasonLiveTest}.
  */
 public class AbortReasonLiveTest {
+  // The sentence every abort message carries, with or without a category in front of it.
+  private static final String LEGACY_SENTENCE = "Transaction has been aborted. Please retry";
+
+  private static final boolean ENABLED =
+      Boolean.parseBoolean(conf("dgraph.test.abortReasonLive", "TEST_ABORT_REASON_LIVE", "false"));
   private static final String HOST = conf("dgraph.test.host", "TEST_HOSTNAME", "localhost");
   private static final int PORT =
       Integer.parseInt(conf("dgraph.test.port", "TEST_GRPC_PORT", "9180"));
@@ -68,6 +82,13 @@ public class AbortReasonLiveTest {
 
   @BeforeClass
   public static void before() {
+    // Checked before a channel is even opened: the default host and port are those of the shared
+    // integration cluster, and the DropAll below must never reach it by accident.
+    if (!ENABLED) {
+      throw new SkipException(
+          "set dgraph.test.abortReasonLive / TEST_ABORT_REASON_LIVE to true to run against a"
+              + " dedicated cluster (docker-compose.abort-reason.yml); this class runs DropAll");
+    }
     channel = ManagedChannelBuilder.forAddress(HOST, PORT).usePlaintext().build();
     client = new DgraphClient(DgraphGrpc.newStub(channel));
     client.alter(Operation.newBuilder().setDropAll(true).build());
@@ -113,7 +134,7 @@ public class AbortReasonLiveTest {
           "server-reported reason should parse to CONFLICT; full message: " + e.getMessage());
       assertTrue(e.isRetryable(), "conflict aborts are retryable");
       assertTrue(
-          e.getMessage().contains("conflict:"),
+          e.getMessage().contains("conflict: " + LEGACY_SENTENCE),
           "full categorized server message should be preserved; got: " + e.getMessage());
     }
   }
@@ -141,10 +162,14 @@ public class AbortReasonLiveTest {
     txn.mutate(
         Mutation.newBuilder().setSetJson(ByteString.copyFromUtf8("{\"name\": \"Manish\"}")).build());
 
-    // Restart Zero; sleeps give the leader time to re-establish (lease renewal, hence the
-    // startTxnTs bump, runs on becoming leader).
+    // Restart Zero. Lease renewal, hence the startTxnTs bump, runs when it becomes leader again.
     runShell(ZERO_RESTART_CMD);
-    Thread.sleep(8000);
+
+    // Zero having a leader again is not enough: until the Alpha's own membership view catches up
+    // it has no Zero connection, and a commit fails with a transport error rather than an abort.
+    // A transaction commits only once, so the stale one cannot be retried; wait instead until a
+    // fresh transaction commits, which proves the Alpha can reach Zero again.
+    awaitCommitsWork();
 
     try {
       txn.commit();
@@ -155,7 +180,7 @@ public class AbortReasonLiveTest {
           AbortReason.STALE_STARTTS,
           "server-reported reason should parse to STALE_STARTTS; full message: " + e.getMessage());
       assertTrue(
-          e.getMessage().contains("stale-startts:"),
+          e.getMessage().contains("stale-startts: " + LEGACY_SENTENCE),
           "full categorized server message should be preserved; got: " + e.getMessage());
     }
   }
@@ -210,12 +235,42 @@ public class AbortReasonLiveTest {
           AbortReason.PREDICATE_MOVE,
           "server-reported reason should parse to PREDICATE_MOVE; full message: " + e.getMessage());
       assertTrue(
-          e.getMessage().contains("predicate-move:"),
+          e.getMessage().contains("predicate-move: " + LEGACY_SENTENCE),
           "full categorized server message should be preserved; got: " + e.getMessage());
     }
   }
 
   // --- helpers ---
+
+  /**
+   * Blocks until a brand-new transaction can mutate and commit, or fails after a minute. Used after
+   * restarting Zero, when the Alpha needs a moment to reconnect before it can arbitrate commits.
+   */
+  private static void awaitCommitsWork() throws InterruptedException {
+    long deadline = System.currentTimeMillis() + 60_000;
+    RuntimeException last = null;
+    while (System.currentTimeMillis() < deadline) {
+      Transaction probe = client.newTransaction();
+      try {
+        probe.mutate(
+            Mutation.newBuilder()
+                .setSetJson(ByteString.copyFromUtf8("{\"probe\": \"after-zero-restart\"}"))
+                .build());
+        probe.commit();
+        return;
+      } catch (RuntimeException e) {
+        last = e;
+        Thread.sleep(1000);
+      } finally {
+        try {
+          probe.discard();
+        } catch (RuntimeException ignored) {
+          // Best effort: the server cleans up a transaction it could not be told to discard.
+        }
+      }
+    }
+    throw new AssertionError("cluster did not accept commits within 60s of restarting Zero", last);
+  }
 
   @SuppressWarnings("unchecked")
   private static Map<String, Object> zeroState() throws Exception {
