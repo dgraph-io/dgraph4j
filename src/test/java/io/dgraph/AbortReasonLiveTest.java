@@ -8,13 +8,17 @@ package io.dgraph;
 import static org.testng.Assert.*;
 
 import com.google.gson.Gson;
+import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
+import com.google.rpc.ErrorInfo;
 import io.dgraph.DgraphProto.Mutation;
 import io.dgraph.DgraphProto.Operation;
 import io.dgraph.DgraphProto.Response;
 import io.dgraph.TxnConflictException.AbortReason;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
+import io.grpc.protobuf.StatusProto;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
@@ -50,7 +54,14 @@ import org.testng.annotations.Test;
  *       localhost:6180}); enables the predicate-move test (needs a multi-group cluster)
  *   <li>{@code dgraph.test.zeroRestartCmd} / {@code TEST_ZERO_RESTART_CMD} — shell command that
  *       restarts Zero; enables the stale-startts test
+ *   <li>{@code dgraph.test.expectAbortDetail} / {@code TEST_EXPECT_ABORT_DETAIL} — set to {@code
+ *       true} when the server is known to send the category as an {@code ErrorInfo} detail; an
+ *       abort without one is then a failure
  * </ul>
+ *
+ * <p>Whenever the server sends the detail, each test also checks that it names the same category
+ * as {@link TxnConflictException#getReason()}. A server from before the detail sends none, and the
+ * check is then skipped unless {@code expectAbortDetail} is set.
  *
  * Tests whose infrastructure is not configured are skipped (not failed). Once opted in, a cluster
  * that cannot be reached or rejects the setup is a failure, not a skip. Run explicitly with {@code
@@ -68,6 +79,9 @@ public class AbortReasonLiveTest {
   private static final String ZERO_HTTP = conf("dgraph.test.zeroHttp", "TEST_ZERO_HTTP", null);
   private static final String ZERO_RESTART_CMD =
       conf("dgraph.test.zeroRestartCmd", "TEST_ZERO_RESTART_CMD", null);
+  private static final boolean EXPECT_ABORT_DETAIL =
+      Boolean.parseBoolean(
+          conf("dgraph.test.expectAbortDetail", "TEST_EXPECT_ABORT_DETAIL", "false"));
 
   private static ManagedChannel channel;
   private static DgraphClient client;
@@ -136,6 +150,7 @@ public class AbortReasonLiveTest {
       assertTrue(
           e.getMessage().contains("conflict: " + LEGACY_SENTENCE),
           "full categorized server message should be preserved; got: " + e.getMessage());
+      assertErrorInfoAgrees(e, "conflict");
     }
   }
 
@@ -182,6 +197,7 @@ public class AbortReasonLiveTest {
       assertTrue(
           e.getMessage().contains("stale-startts: " + LEGACY_SENTENCE),
           "full categorized server message should be preserved; got: " + e.getMessage());
+      assertErrorInfoAgrees(e, "stale-startts");
     }
   }
 
@@ -237,10 +253,45 @@ public class AbortReasonLiveTest {
       assertTrue(
           e.getMessage().contains("predicate-move: " + LEGACY_SENTENCE),
           "full categorized server message should be preserved; got: " + e.getMessage());
+      assertErrorInfoAgrees(e, "predicate-move");
     }
   }
 
   // --- helpers ---
+
+  /**
+   * Checks the structured reason the server sent against the category the test expects. A server
+   * that sends the {@code ErrorInfo} detail must name {@code expectedCategory} in it. A server from
+   * before the detail sends none: that passes, unless {@code expectAbortDetail} says this server
+   * is known to send it.
+   */
+  private static void assertErrorInfoAgrees(
+      TxnConflictException txnConflictException, String expectedCategory) {
+    com.google.rpc.Status statusProto = StatusProto.fromThrowable(txnConflictException);
+    for (Any detailAny : statusProto.getDetailsList()) {
+      if (!detailAny.is(ErrorInfo.class)) {
+        continue;
+      }
+      ErrorInfo errorInfo;
+      try {
+        errorInfo = detailAny.unpack(ErrorInfo.class);
+      } catch (InvalidProtocolBufferException invalidProtocolBufferException) {
+        throw new AssertionError(
+            "the server sent an ErrorInfo detail that does not decode",
+            invalidProtocolBufferException);
+      }
+      if (TxnConflictException.ABORT_ERROR_INFO_DOMAIN.equals(errorInfo.getDomain())) {
+        assertEquals(
+            errorInfo.getReason(),
+            expectedCategory,
+            "the server's ErrorInfo detail must name the same category as the message prefix");
+        return;
+      }
+    }
+    assertFalse(
+        EXPECT_ABORT_DETAIL,
+        "expectAbortDetail is set, but the server sent no ErrorInfo detail for this abort");
+  }
 
   /**
    * Blocks until a brand-new transaction can mutate and commit, or fails after a minute. Used after
