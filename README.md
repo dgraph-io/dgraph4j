@@ -535,6 +535,10 @@ try {
 ([dgraph-io/dgraph#9747](https://github.com/dgraph-io/dgraph/pull/9747)). Against an older server it
 returns `UNKNOWN`, and `getMessage()` always carries the server's full explanation.
 
+The reason comes from the structured error detail a current server attaches to the abort. Against a
+server that predates the detail it comes from the prefix on the abort message, so the same code
+works with both.
+
 ```java
 // Routing by subclass — e.g., steering away from a draining node
 try {

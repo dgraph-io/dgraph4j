@@ -15,6 +15,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.1.0/),
   causes the server leaves uncategorized, report `UNKNOWN`. `getMessage()` and `isRetryable()` are
   unchanged. ([#290])
 
+**Changed**
+
+- `TxnConflictException.getReason()` reads the category from the structured error detail
+  (`google.rpc.ErrorInfo`) that Dgraph servers with
+  [dgraph-io/dgraph#9940](https://github.com/dgraph-io/dgraph/pull/9940) attach to an abort. Against
+  a server that sends only the description prefix, the prefix is parsed as before. The values of
+  `AbortReason` and the exception message are unchanged.
+- `com.google.api.grpc:proto-google-common-protos` is now a declared dependency. It was already on
+  the classpath through `grpc-protobuf`, at the same version.
+
 ## [25.1.0] - 2026-12-11
 
 **Changed**

@@ -93,6 +93,11 @@ dependencies {
     implementation "io.grpc:grpc-netty:${grpcVersion}"
     implementation "io.grpc:grpc-stub:${grpcVersion}"
 
+    // google.rpc.ErrorInfo, the error detail a Dgraph server names an abort's category in.
+    // grpc-protobuf already brings this version in; it is declared because the client now uses
+    // it directly.
+    implementation 'com.google.api.grpc:proto-google-common-protos:2.51.0'
+
     implementation 'com.google.guava:guava:33.4.8-jre'
 
     // Explicit matching of protobuf-java and protoc versions to address
